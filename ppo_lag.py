@@ -1,16 +1,50 @@
+import numpy as np
 import safety_gymnasium
 
+class PPOMemory:
+    def __init__(self, batch_size):
+        self.states = []
+        self.probs = []
+        self.vals = []
+        self.actions = []
+        self.rewards = []
+        self.dones = []
+
+        self.batch_size = batch_size
+
+    def generate_batches(self):
+        n_states = len(self.states)
+        batch_start = np.arange(0, n_states, self.batch_size)
+        indices = np.arange(n_states, dtype=np.int64)
+        np.random.shuffle(indices)
+        batches = [indices[i:i+self.batch_size] for i in batch_start]
+
+        return np.array(self.states),\
+                np.array(self.actions),\
+                np.array(self.probs),\
+                np.array(self.vals),\
+                np.array(self.rewards),\
+                np.array(self.dones),\
+                batches
+
+    def store_memory(self, state, action, probs, vals, reward, done):
+        self.states.append(state)
+        self.actions.append(action)
+        self.probs.append(probs)
+        self.vals.append(vals)
+        self.rewards.append(reward)
+        self.dones.append(done)
+
+    def clear_memory(self):
+        self.states = []
+        self.probs = []
+        self.actions = []
+        self.rewards = []
+        self.dones = []
+        self.vals = []
+
 def main():
-    env = safety_gymnasium.vector.make("SafetyPointGoal1-v0", num_envs=8)
-    obs, info = env.reset(seed=0)
-
-    for _ in range(1000):
-        action = env.action_space.sample()  # replace with your policy later
-        obs, reward, cost, terminated, truncated, info = env.step(action)
-        # reward and cost are arrays of length 8, one per env
-        # finished envs auto-reset, so no manual reset needed
-
-    env.close()
+    env = safety_gymnasium.make("SafetyPointGoal1-v0")
 
 if __name__ == "__main__":
     main()
