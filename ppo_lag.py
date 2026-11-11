@@ -40,7 +40,7 @@ class PPOLag:
             t_so_far += np.sum(batch_lens)
 
             # Calculate V_(phi, k)
-            V, _ = self.evaluate(batch_obs)
+            V, _ = self.evaluate(batch_obs, batch_acts)
 
             # STEP 5: Calculate advantage
             A_k = batch_rtgs - V.detach()
@@ -98,7 +98,7 @@ class PPOLag:
         while t < self.timesteps_per_batch:
             # Rewards this episode
             ep_rews = []
-            obs = self.env.reset()
+            obs, info = self.env.reset()
             done = False
 
             for ep_t in range(self.max_timesteps_per_episode):
@@ -108,7 +108,8 @@ class PPOLag:
                 # Collect observation
                 batch_obs.append(obs)
                 action, log_prob = self.get_action(obs)
-                obs, rew, done, _ = self.env.step(action)
+                obs, rew, cost, terminated, truncated, info = self.env.step(action)
+                done = terminated or truncated
   
                 # Collect reward, action, and log prob
                 ep_rews.append(rew)
@@ -123,9 +124,9 @@ class PPOLag:
             batch_rews.append(ep_rews)
         
         # Reshape data as tensors in the shape specified before returning
-        batch_obs = torch.tensor(batch_obs, dtype=torch.float)
-        batch_acts = torch.tensor(batch_acts, dtype=torch.float)
-        batch_log_probs = torch.tensor(batch_log_probs, dtype=torch.float)
+        batch_obs = torch.tensor(np.array(batch_obs), dtype=torch.float)
+        batch_acts = torch.tensor(np.array(batch_acts), dtype=torch.float)
+        batch_log_probs = torch.tensor(np.array(batch_log_probs), dtype=torch.float)
 
         # ALG STEP #4
         batch_rtgs = self.compute_rtgs(batch_rews)
@@ -148,7 +149,7 @@ class PPOLag:
             for rew in reversed(ep_rews):
                 discounted_reward = rew + discounted_reward * self.gamma
                 batch_rtgs.insert(0, discounted_reward)
-        batch_rtgs = torch.tensor(batch_rtgs, dtype="float")
+        batch_rtgs = torch.tensor(batch_rtgs, dtype=torch.float)
         return batch_rtgs
 
     def _init_hyperparameters(self):
