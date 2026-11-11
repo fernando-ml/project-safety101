@@ -67,7 +67,7 @@ class PPOLag:
                 self.actor_optim.step()
 
                 # Calculate V_phi and pi_theta(a_t | s_t)    
-
+                V, curr_log_probs = self.evaluate(batch_obs, batch_acts)
                 
                 # Calculate gradients and perform backward propagation for critic network    
                 self.critic_optim.zero_grad()    
@@ -128,13 +128,13 @@ class PPOLag:
         batch_acts = torch.tensor(np.array(batch_acts), dtype=torch.float)
         batch_log_probs = torch.tensor(np.array(batch_log_probs), dtype=torch.float)
 
-        # ALG STEP #4
+        # STEP 4: Compute rewards-to-go
         batch_rtgs = self.compute_rtgs(batch_rews)
 
         # Return the batch data
         return batch_obs, batch_acts, batch_log_probs, batch_rtgs, batch_lens
 
-    # Samples an action
+    # Samples an action from the actor's current policy
     def get_action(self, obs):
         mean = self.actor(obs)
         dist = MultivariateNormal(mean, self.cov_mat)
@@ -154,13 +154,23 @@ class PPOLag:
 
     def _init_hyperparameters(self):
         self.timesteps_per_batch = 4800             # timesteps per batch
-        self.max_timesteps_per_episode = 1600       # timesteps per episode
+        self.max_timesteps_per_episode = 1500       # timesteps per episode
         self.gamma = 0.95                           # discount factor
         self.n_epochs_per_iteration = 5             # epochs per iteration
         self.clip = 0.2                             # epsilon, recommended by paper
         self.lr = 0.005                             # learning rate
 
 env = safety_gymnasium.make('SafetyPointGoal1-v0')
-obs, info = env.reset()
 model = PPOLag(env)
-model.learn(10000)
+model.learn(500000)
+
+# Test it out
+env = safety_gymnasium.make("SafetyPointGoal1-v0", render_mode="human")
+obs, _ = env.reset()
+
+for i in range(10000):
+    action, log_prob = model.get_action(obs)
+    obs, rew, cost, terminated, truncated, info = env.step(action)
+
+    if terminated or truncated:
+        break
