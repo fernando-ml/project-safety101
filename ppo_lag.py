@@ -1,50 +1,98 @@
-import numpy as np
-import safety_gymnasium
+import torch
+import torch.nn as nn
 
-class PPOMemory:
-    def __init__(self, batch_size):
-        self.states = []
-        self.probs = []
-        self.vals = []
-        self.actions = []
-        self.rewards = []
-        self.dones = []
+from torch.optim import Adam
+from torch.distributions import MultivariateNormal
 
-        self.batch_size = batch_size
+from network import FeedForwardNN
 
-    def generate_batches(self):
-        n_states = len(self.states)
-        batch_start = np.arange(0, n_states, self.batch_size)
-        indices = np.arange(n_states, dtype=np.int64)
-        np.random.shuffle(indices)
-        batches = [indices[i:i+self.batch_size] for i in batch_start]
+class PPOLag:
 
-        return np.array(self.states),\
-                np.array(self.actions),\
-                np.array(self.probs),\
-                np.array(self.vals),\
-                np.array(self.rewards),\
-                np.array(self.dones),\
-                batches
+    def __init__(self, env):
+        self.env = env
+        self.obs_dim = env.observation_space.shape[0]
+        self.act_dim = env.action_space.shape[0]
+        self._init_hyperparameters()
 
-    def store_memory(self, state, action, probs, vals, reward, done):
-        self.states.append(state)
-        self.actions.append(action)
-        self.probs.append(probs)
-        self.vals.append(vals)
-        self.rewards.append(reward)
-        self.dones.append(done)
+        # STEP 1: Initialize actor and critic
+        self.actor = FeedForwardNN(self.obs_dim, self.act_dim)
+        self.critic = FeedForwardNN(self.obs_dim, 1)
 
-    def clear_memory(self):
-        self.states = []
-        self.probs = []
-        self.actions = []
-        self.rewards = []
-        self.dones = []
-        self.vals = []
+    def learn(self, timesteps):
+        t_so_far = 0
 
-def main():
-    env = safety_gymnasium.make("SafetyPointGoal1-v0")
+        # STEP 2: Repeat for k = 0, 1, 2...
+        while t_so_far < timesteps:
+            batch_obs, batch_acts, batch_log_probs, batch_rtgs, batch_lens = self.rollout()
 
-if __name__ == "__main__":
-    main()
+    def rollout(self):
+        # Batch data
+        batch_obs = []             # batch observations
+        batch_acts = []            # batch actions
+        batch_log_probs = []       # log probs of each action
+        batch_rews = []            # batch rewards
+        batch_rtgs = []            # batch rewards-to-go
+        batch_lens = []            # episodic lengths in batch
+
+        # Number of timesteps run so far this batch
+        t = 0
+        while t < self.timesteps_per_batch:
+            # Rewards this episode
+            ep_rews = []
+            obs = self.env.reset()
+            done = False
+
+            for ep_t in range(self.max_timesteps_per_episode):
+                # Increment timesteps ran this batch so far
+                t += 1
+
+                # Collect observation
+                batch_obs.append(obs)
+                action, log_prob = self.get_action(obs)
+                obs, rew, done, _ = self.env.step(action)
+  
+                # Collect reward, action, and log prob
+                ep_rews.append(rew)
+                batch_acts.append(action)
+                batch_log_probs.append(log_prob)
+
+                if done:
+                    break
+
+            # Collect episodic length and rewards
+            batch_lens.append(ep_t + 1) # plus 1 because timestep starts at 0
+            batch_rews.append(ep_rews)
+        
+        # Reshape data as tensors in the shape specified before returning
+        batch_obs = torch.tensor(batch_obs, dtype=torch.float)
+        batch_acts = torch.tensor(batch_acts, dtype=torch.float)
+        batch_log_probs = torch.tensor(batch_log_probs, dtype=torch.float)
+
+        # ALG STEP #4
+        batch_rtgs = self.compute_rtgs(batch_rews)
+
+        # Return the batch data
+        return batch_obs, batch_acts, batch_log_probs, batch_rtgs, batch_lens
+
+    # Samples an action
+    def get_action(self, obs):
+        mean = self.actor(obs)
+        dist = MultivariateNormal(mean, self.cov_mat)
+        action = dist.sample()
+        log_prob = dist.log_prob(action)
+        return action.detach().numpy(), log_prob.detach()
+
+    def compute_rtgs(self, batch_rews):
+        batch_rtgs = []
+        for ep_rews in reversed(batch_rews):
+            discounted_reward = 0
+            for rew in reversed(ep_rews):
+                discounted_reward = rew + discounted_reward * self.gamma
+                batch_rtgs.insert(0, discounted_reward)
+        batch_rtgs = torch.tensor(batch_rtgs, dtype="float")
+        return batch_rtgs
+
+    def _init_hyperparameters(self):
+        self.timesteps_per_batch = 4800            # timesteps per batch
+        self.max_timesteps_per_episode = 1600      # timesteps per episode
+        self.gamma = 0.95                          # discount factor
