@@ -1,5 +1,7 @@
 import torch
 import torch.nn as nn
+import numpy as np
+import safety_gymnasium
 
 from torch.optim import Adam
 from torch.distributions import MultivariateNormal
@@ -18,12 +20,69 @@ class PPOLag:
         self.actor = FeedForwardNN(self.obs_dim, self.act_dim)
         self.critic = FeedForwardNN(self.obs_dim, 1)
 
+        # Initialize optimizers
+        self.critic_optim = Adam(self.critic.parameters(), lr=self.lr)
+        self.actor_optim = Adam(self.actor.parameters(), lr=self.lr)
+
+        # Create covariance matrices
+        self.cov_var = torch.full(size=(self.act_dim,), fill_value=0.5)
+        self.cov_mat = torch.diag(self.cov_var)
+
     def learn(self, timesteps):
         t_so_far = 0
 
         # STEP 2: Repeat for k = 0, 1, 2...
         while t_so_far < timesteps:
+            
             batch_obs, batch_acts, batch_log_probs, batch_rtgs, batch_lens = self.rollout()
+
+            # Calculate how many timesteps we collected this batch
+            t_so_far += np.sum(batch_lens)
+
+            # Calculate V_(phi, k)
+            V, _ = self.evaluate(batch_obs)
+
+            # STEP 5: Calculate advantage
+            A_k = batch_rtgs - V.detach()
+            A_k = (A_k - A_k.mean()) / (A_k.std() + 1e-10)
+
+            for _ in range(self.n_epochs_per_iteration):
+
+                # Calculate pi_theta(a_t | s_t)
+                V, curr_log_probs = self.evaluate(batch_obs, batch_acts)
+
+                # Calculate ratios
+                ratios = torch.exp(curr_log_probs - batch_log_probs)
+
+                # Calculate surrogate losses
+                surr1 = ratios * A_k
+                surr2 = torch.clamp(ratios, 1 - self.clip, 1 + self.clip) * A_k
+
+                actor_loss = (-torch.min(surr1, surr2)).mean()
+                critic_loss = nn.MSELoss()(V, batch_rtgs)
+
+                # Calculate gradients and perform backward propagation for actor network
+                self.actor_optim.zero_grad()
+                actor_loss.backward()
+                self.actor_optim.step()
+
+                # Calculate V_phi and pi_theta(a_t | s_t)    
+
+                
+                # Calculate gradients and perform backward propagation for critic network    
+                self.critic_optim.zero_grad()    
+                critic_loss.backward()    
+                self.critic_optim.step()
+
+    def evaluate(self, batch_obs, batch_acts):
+        V = self.critic(batch_obs).squeeze()
+
+        # Calculate log probs of batch actions using most recent actor network
+        mean = self.actor(batch_obs)
+        dist = MultivariateNormal(mean, self.cov_mat)
+        log_probs = dist.log_prob(batch_acts)
+
+        return V, log_probs
 
     def rollout(self):
         # Batch data
@@ -93,6 +152,14 @@ class PPOLag:
         return batch_rtgs
 
     def _init_hyperparameters(self):
-        self.timesteps_per_batch = 4800            # timesteps per batch
-        self.max_timesteps_per_episode = 1600      # timesteps per episode
-        self.gamma = 0.95                          # discount factor
+        self.timesteps_per_batch = 4800             # timesteps per batch
+        self.max_timesteps_per_episode = 1600       # timesteps per episode
+        self.gamma = 0.95                           # discount factor
+        self.n_epochs_per_iteration = 5             # epochs per iteration
+        self.clip = 0.2                             # epsilon, recommended by paper
+        self.lr = 0.005                             # learning rate
+
+env = safety_gymnasium.make('SafetyPointGoal1-v0')
+obs, info = env.reset()
+model = PPOLag(env)
+model.learn(10000)
