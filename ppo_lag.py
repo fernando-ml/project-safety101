@@ -65,9 +65,6 @@ class PPOLag:
                 actor_loss.backward()
                 self.actor_optim.step()
 
-                # Calculate V_phi and pi_theta(a_t | s_t)    
-                V, curr_log_probs = self.evaluate(batch_obs, batch_acts)
-                
                 # Calculate gradients and perform backward propagation for critic network    
                 self.critic_optim.zero_grad()    
                 critic_loss.backward()    
@@ -166,29 +163,22 @@ class PPOLag:
         batch_advs = []
         batch_returns = []
 
-        for ep_rews, ep_vals, last_val in zip(batch_rews, batch_vals, batch_last_vals):
+        for ep in reversed(range(len(batch_rews))):
+            ep_rews = batch_rews[ep]
+            ep_vals = batch_vals[ep]
             gae = 0
-            next_val = last_val
+            next_val = batch_last_vals[ep]
+
             for i in reversed(range(len(ep_rews))):
                 delta = ep_rews[i] + self.gamma * next_val - ep_vals[i]
                 gae = delta + self.gamma * self.lam * gae
-                batch_advs.append(gae)
-                batch_returns.append(gae + ep_vals[i])
+                batch_advs.insert(0, gae)
+                batch_returns.insert(0, gae + ep_vals[i])
                 next_val = ep_vals[i]
+
         batch_advs = torch.tensor(batch_advs, dtype=torch.float)
         batch_returns = torch.tensor(batch_returns, dtype=torch.float)
         return batch_advs, batch_returns
-
-    
-    def compute_rtgs(self, batch_rews):
-        batch_rtgs = []
-        for ep_rews in reversed(batch_rews):
-            discounted_reward = 0
-            for rew in reversed(ep_rews):
-                discounted_reward = rew + discounted_reward * self.gamma
-                batch_rtgs.insert(0, discounted_reward)
-        batch_rtgs = torch.tensor(batch_rtgs, dtype=torch.float)
-        return batch_rtgs
 
     def _init_hyperparameters(self):
         self.timesteps_per_batch = 4800             # timesteps per batch
