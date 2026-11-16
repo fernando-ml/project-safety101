@@ -34,7 +34,7 @@ class PPOLag:
         # STEP 2: Repeat for k = 0, 1, 2...
         while t_so_far < timesteps:
             
-            batch_obs, batch_acts, batch_log_probs, batch_rtgs, batch_lens = self.rollout()
+            batch_obs, batch_acts, batch_log_probs, batch_advs, batch_returns, batch_lens = self.rollout()
 
             # Calculate how many timesteps we collected this batch
             t_so_far += np.sum(batch_lens)
@@ -42,11 +42,10 @@ class PPOLag:
             # Calculate V_(phi, k)
             V, _ = self.evaluate(batch_obs, batch_acts)
 
-            # STEP 5: Calculate advantage
-            A_k = batch_rtgs - V.detach()
-            A_k = (A_k - A_k.mean()) / (A_k.std() + 1e-10)
+            # STEP 5: Calculate advantage using GAE
+            A_k = (batch_advs - batch_advs.mean()) / (batch_advs.std() + 1e-10)
 
-            for _ in range(self.n_epochs_per_iteration):
+            for _ in range(self.epochs_per_iteration):
 
                 # Calculate pi_theta(a_t | s_t)
                 V, curr_log_probs = self.evaluate(batch_obs, batch_acts)
@@ -59,7 +58,7 @@ class PPOLag:
                 surr2 = torch.clamp(ratios, 1 - self.clip, 1 + self.clip) * A_k
 
                 actor_loss = (-torch.min(surr1, surr2)).mean()
-                critic_loss = nn.MSELoss()(V, batch_rtgs)
+                critic_loss = nn.MSELoss()(V, batch_returns)
 
                 # Calculate gradients and perform backward propagation for actor network
                 self.actor_optim.zero_grad()
@@ -74,6 +73,8 @@ class PPOLag:
                 critic_loss.backward()    
                 self.critic_optim.step()
 
+    # Takes in batched states and batched actions
+    # Outputs the current critic's value and current actor's value
     def evaluate(self, batch_obs, batch_acts):
         V = self.critic(batch_obs).squeeze()
 
@@ -84,20 +85,23 @@ class PPOLag:
 
         return V, log_probs
 
+    # Collects experience. Stores 
     def rollout(self):
         # Batch data
-        batch_obs = []             # batch observations
-        batch_acts = []            # batch actions
-        batch_log_probs = []       # log probs of each action
-        batch_rews = []            # batch rewards
-        batch_rtgs = []            # batch rewards-to-go
-        batch_lens = []            # episodic lengths in batch
+        batch_obs = []              # batch observations
+        batch_acts = []             # batch actions
+        batch_log_probs = []        # log probs of each action
+        batch_rews = []             # batch rewards (list of lists)
+        batch_vals = []             # batch values predicted by critic
+        batch_last_vals = []        # last value in the batch predicted by critic
+        batch_lens = []             # episodic lengths in batch
 
         # Number of timesteps run so far this batch
         t = 0
         while t < self.timesteps_per_batch:
             # Rewards this episode
             ep_rews = []
+            ep_vals = []
             obs, info = self.env.reset()
             done = False
 
@@ -107,6 +111,12 @@ class PPOLag:
 
                 # Collect observation
                 batch_obs.append(obs)
+
+                # Critic prediction for GAE
+                with torch.no_grad():
+                    val = self.critic(torch.tensor(obs, dtype=torch.float)).item()
+                ep_vals.append(val)
+
                 action, log_prob = self.get_action(obs)
                 obs, rew, cost, terminated, truncated, info = self.env.step(action)
                 done = terminated or truncated
@@ -119,9 +129,18 @@ class PPOLag:
                 if done:
                     break
 
+            if terminated:
+                last_val = 0.0
+            else:
+                with torch.no_grad():
+                    last_val = self.critic(torch.tensor(obs, dtype=torch.float)).item()
+
             # Collect episodic length and rewards
             batch_lens.append(ep_t + 1) # plus 1 because timestep starts at 0
             batch_rews.append(ep_rews)
+            batch_vals.append(ep_vals)
+            batch_last_vals.append(last_val)
+
         
         # Reshape data as tensors in the shape specified before returning
         batch_obs = torch.tensor(np.array(batch_obs), dtype=torch.float)
@@ -129,10 +148,10 @@ class PPOLag:
         batch_log_probs = torch.tensor(np.array(batch_log_probs), dtype=torch.float)
 
         # STEP 4: Compute rewards-to-go
-        batch_rtgs = self.compute_rtgs(batch_rews)
+        batch_advs, batch_returns = self.compute_gae(batch_rews, batch_vals, batch_last_vals)
 
         # Return the batch data
-        return batch_obs, batch_acts, batch_log_probs, batch_rtgs, batch_lens
+        return batch_obs, batch_acts, batch_log_probs, batch_advs, batch_returns, batch_lens
 
     # Samples an action from the actor's current policy
     def get_action(self, obs):
@@ -142,6 +161,25 @@ class PPOLag:
         log_prob = dist.log_prob(action)
         return action.detach().numpy(), log_prob.detach()
 
+    # Computes GAE, returns advantages at each timestep and return (advantage + V(s))
+    def compute_gae(self, batch_rews, batch_vals, batch_last_vals):
+        batch_advs = []
+        batch_returns = []
+
+        for ep_rews, ep_vals, last_val in zip(batch_rews, batch_vals, batch_last_vals):
+            gae = 0
+            next_val = last_val
+            for i in reversed(range(len(ep_rews))):
+                delta = ep_rews[i] + self.gamma * next_val - ep_vals[i]
+                gae = delta + self.gamma * self.lam * gae
+                batch_advs.append(gae)
+                batch_returns.append(gae + ep_vals[i])
+                next_val = ep_vals[i]
+        batch_advs = torch.tensor(batch_advs, dtype=torch.float)
+        batch_returns = torch.tensor(batch_returns, dtype=torch.float)
+        return batch_advs, batch_returns
+
+    
     def compute_rtgs(self, batch_rews):
         batch_rtgs = []
         for ep_rews in reversed(batch_rews):
@@ -156,9 +194,10 @@ class PPOLag:
         self.timesteps_per_batch = 4800             # timesteps per batch
         self.max_timesteps_per_episode = 1500       # timesteps per episode
         self.gamma = 0.95                           # discount factor
-        self.n_epochs_per_iteration = 5             # epochs per iteration
+        self.epochs_per_iteration = 5               # epochs per iteration
         self.clip = 0.2                             # epsilon, recommended by paper
         self.lr = 0.005                             # learning rate
+        self.lam = 0.95                             # GAE estimator
 
 env = safety_gymnasium.make('SafetyPointGoal1-v0')
 model = PPOLag(env)
