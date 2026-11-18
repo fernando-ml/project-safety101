@@ -25,7 +25,9 @@ class PPOLag:
         self.log_std = nn.Parameter(torch.full((self.act_dim,), -0.5))
 
         # Initialize the lagrangian in PPO-lag
-        self.lagrange_mult = 0.0
+        self.lagrange_param = nn.Parameter(torch.tensor(0.001))
+        self.lambda_optim = Adam([self.lagrange_param], lr=0.035)
+
 
         # Initialize optimizers
         self.critic_optim = Adam(self.critic.parameters(), lr=self.lr)
@@ -46,49 +48,71 @@ class PPOLag:
 
             # Update lambda once per iteration from the measured episode cost
             mean_ep_cost = np.mean(batch_ep_costs)
-            self.lagrange_mult = max(0.0, self.lagrange_mult + self.lambda_lr * (mean_ep_cost - self.cost_limit))
+            self.lambda_optim.zero_grad()
+            (-self.lagrange_param * (mean_ep_cost - self.cost_limit)).backward()
+            self.lambda_optim.step()
+            with torch.no_grad():
+                self.lagrange_param.clamp_(min=0.0)
+            lam = self.lagrange_param.item()
 
             # STEP 5: Calculate advantage using GAE for everything
             A_r = (batch_advs - batch_advs.mean()) / (batch_advs.std() + 1e-10)
-            A_c = (batch_cadvs - batch_cadvs.mean()) / (batch_cadvs.std() + 1e-10)
-            A_k = (A_r - self.lagrange_mult * A_c) / (1 + self.lagrange_mult)
+            c_std = batch_cadvs.std()
+            A_c = (batch_cadvs - batch_cadvs.mean()) / (c_std + 1e-3) if c_std > 1e-3 else torch.zeros_like(batch_cadvs)
+            A_k = (A_r - lam * A_c) / (1 + lam)
+
+            n = batch_obs.shape[0]
 
             for _ in range(self.epochs_per_iteration):
 
-                # Calculate pi_theta(a_t | s_t)
-                V, curr_log_probs = self.evaluate(batch_obs, batch_acts)
-                V_c = self.cost_critic(batch_obs).squeeze()
+                for mb in self.get_minibatch_indices(n):
 
-                # Calculate ratios, undoes the log probs
-                ratios = torch.exp(curr_log_probs - batch_log_probs)
+                    # Pull out just this chunk's data
+                    obs = batch_obs[mb]
+                    acts = batch_acts[mb]
+                    old_log_probs = batch_log_probs[mb]
+                    adv = A_k[mb]
+                    returns = batch_returns[mb]
+                    creturns = batch_creturns[mb]
 
-                # Calculate surrogate losses
-                surr1 = ratios * A_k
-                surr2 = torch.clamp(ratios, 1 - self.clip, 1 + self.clip) * A_k
+                    # Calculate pi_theta(a_t | s_t)
+                    V, curr_log_probs = self.evaluate(obs, acts)
+                    V_c = self.cost_critic(obs).squeeze(-1)
 
-                actor_loss = (-torch.min(surr1, surr2)).mean()
-                critic_loss = nn.MSELoss()(V, batch_returns)
-                cost_critic_loss = nn.MSELoss()(V_c, batch_creturns)
+                    # Calculate ratios, undoes the log probs
+                    ratios = torch.exp(curr_log_probs - old_log_probs)
 
-                # Calculate gradients and perform backward propagation for actor network
-                self.actor_optim.zero_grad()
-                actor_loss.backward()
-                self.actor_optim.step()
+                    # Calculate surrogate losses
+                    surr1 = ratios * adv
+                    surr2 = torch.clamp(ratios, 1 - self.clip, 1 + self.clip) * adv
 
-                # Calculate gradients and perform backward propagation for reward critic network    
-                self.critic_optim.zero_grad()    
-                critic_loss.backward()    
-                self.critic_optim.step()
+                    actor_loss = (-torch.min(surr1, surr2)).mean()
+                    critic_loss = nn.MSELoss()(V, returns)
+                    cost_critic_loss = nn.MSELoss()(V_c, creturns)
 
-                # Calculate gradients and perform backward propagation for cost critic network
-                self.cost_critic_optim.zero_grad()
-                cost_critic_loss.backward()
-                self.cost_critic_optim.step()
+                    # Calculate gradients and perform backward propagation for actor network
+                    self.actor_optim.zero_grad()
+                    actor_loss.backward()
+                    self.actor_optim.step()
+
+                    # Calculate gradients and perform backward propagation for reward critic network    
+                    self.critic_optim.zero_grad()    
+                    critic_loss.backward()    
+                    self.critic_optim.step()
+
+                    # Calculate gradients and perform backward propagation for cost critic network
+                    self.cost_critic_optim.zero_grad()
+                    cost_critic_loss.backward()
+                    self.cost_critic_optim.step()
+
+            print(f"steps {t_so_far} | ep cost {mean_ep_cost:.1f} | lambda {lam:.3f} | "
+                f"std {torch.exp(self.log_std).mean().item():.3f} | A_c std {batch_cadvs.std().item():.4f} | "
+                f"cost critic loss {cost_critic_loss.item():.3f}")
 
     # Takes in batched states and batched actions
     # Outputs the current critic's value and current actor's value
     def evaluate(self, batch_obs, batch_acts):
-        V = self.critic(batch_obs).squeeze()
+        V = self.critic(batch_obs).squeeze(-1)
 
         # Calculate log probs of batch actions using most recent actor network
         mean = self.actor(batch_obs)
@@ -165,7 +189,6 @@ class PPOLag:
             batch_cvals.append(ep_cvals)
             batch_last_cvals.append(last_cval)
             batch_ep_costs.append(sum(ep_costs)) 
-
         
         # Reshape data as tensors in the shape specified before returning
         batch_obs = torch.tensor(np.array(batch_obs), dtype=torch.float)
@@ -187,6 +210,15 @@ class PPOLag:
         action = dist.sample()
         log_prob = dist.log_prob(action).sum(-1)
         return action.detach().numpy(), log_prob.item()
+
+    # Shuffles the indices and gives it to you in chunks of 64
+    def get_minibatch_indices(self, n):
+        idx = torch.randperm(n)
+        chunks = []
+        for start in range(0, n, self.minibatch_size):
+            end = start + self.minibatch_size
+            chunks.append(idx[start:end])
+        return chunks
 
     # Computes GAE, returns advantages at each timestep and return (advantage + V(s))
     def compute_gae(self, batch_rews, batch_vals, batch_last_vals):
@@ -211,19 +243,20 @@ class PPOLag:
         return batch_advs, batch_returns
 
     def _init_hyperparameters(self):
-        self.timesteps_per_batch = 4800             # timesteps per batch
+        self.timesteps_per_batch = 20000            # timesteps per batch
         self.max_timesteps_per_episode = 1500       # timesteps per episode
-        self.gamma = 0.95                           # discount factor
-        self.epochs_per_iteration = 5               # epochs per iteration
+        self.gamma = 0.99                           # discount factor
+        self.epochs_per_iteration = 10              # epochs per iteration
+        self.minibatch_size = 64                    # minibatch size
         self.clip = 0.2                             # epsilon
-        self.lr = 0.005                             # learning rate
+        self.lr = 0.0003                            # learning rate
         self.lam = 0.95                             # GAE estimator
         self.cost_limit = 25                        # cost limit
-        self.lambda_lr = 0.01                       # learning rate for lagrangian
+        self.lambda_lr = 0.001                      # learning rate for lagrangian
 
 env = safety_gymnasium.make('SafetyPointGoal1-v0')
 model = PPOLag(env)
-model.learn(500000)
+model.learn(1000000)
 
 # Test it out
 env = safety_gymnasium.make("SafetyPointGoal1-v0", render_mode="human")
