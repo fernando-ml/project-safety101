@@ -4,7 +4,7 @@ import numpy as np
 import safety_gymnasium
 
 from torch.optim import Adam
-from torch.distributions import MultivariateNormal
+from torch.distributions import Normal
 
 from network import FeedForwardNN
 
@@ -20,13 +20,12 @@ class PPOLag:
         self.actor = FeedForwardNN(self.obs_dim, self.act_dim)
         self.critic = FeedForwardNN(self.obs_dim, 1)
 
+        # Initialize the actor's standard deviation
+        self.log_std = nn.Parameter(torch.full((self.act_dim,), -0.5))
+
         # Initialize optimizers
         self.critic_optim = Adam(self.critic.parameters(), lr=self.lr)
-        self.actor_optim = Adam(self.actor.parameters(), lr=self.lr)
-
-        # Create covariance matrices
-        self.cov_var = torch.full(size=(self.act_dim,), fill_value=0.5)
-        self.cov_mat = torch.diag(self.cov_var)
+        self.actor_optim = Adam(list(self.actor.parameters()) + [self.log_std], lr=self.lr)
 
     def learn(self, timesteps):
         t_so_far = 0
@@ -39,9 +38,6 @@ class PPOLag:
             # Calculate how many timesteps we collected this batch
             t_so_far += np.sum(batch_lens)
 
-            # Calculate V_(phi, k)
-            V, _ = self.evaluate(batch_obs, batch_acts)
-
             # STEP 5: Calculate advantage using GAE
             A_k = (batch_advs - batch_advs.mean()) / (batch_advs.std() + 1e-10)
 
@@ -50,7 +46,7 @@ class PPOLag:
                 # Calculate pi_theta(a_t | s_t)
                 V, curr_log_probs = self.evaluate(batch_obs, batch_acts)
 
-                # Calculate ratios
+                # Calculate ratios, undoes the log probs
                 ratios = torch.exp(curr_log_probs - batch_log_probs)
 
                 # Calculate surrogate losses
@@ -77,8 +73,8 @@ class PPOLag:
 
         # Calculate log probs of batch actions using most recent actor network
         mean = self.actor(batch_obs)
-        dist = MultivariateNormal(mean, self.cov_mat)
-        log_probs = dist.log_prob(batch_acts)
+        dist = Normal(mean, torch.exp(self.log_std))
+        log_probs = dist.log_prob(batch_acts).sum(-1)
 
         return V, log_probs
 
@@ -153,10 +149,10 @@ class PPOLag:
     # Samples an action from the actor's current policy
     def get_action(self, obs):
         mean = self.actor(obs)
-        dist = MultivariateNormal(mean, self.cov_mat)
+        dist = Normal(mean, torch.exp(self.log_std))
         action = dist.sample()
-        log_prob = dist.log_prob(action)
-        return action.detach().numpy(), log_prob.detach()
+        log_prob = dist.log_prob(action).sum(-1)
+        return action.detach().numpy(), log_prob.item()
 
     # Computes GAE, returns advantages at each timestep and return (advantage + V(s))
     def compute_gae(self, batch_rews, batch_vals, batch_last_vals):
@@ -198,7 +194,8 @@ env = safety_gymnasium.make("SafetyPointGoal1-v0", render_mode="human")
 obs, _ = env.reset()
 
 for i in range(10000):
-    action, log_prob = model.get_action(obs)
+    with torch.no_grad():
+        action = model.actor(torch.tensor(obs, dtype=torch.float)).numpy()
     obs, rew, cost, terminated, truncated, info = env.step(action)
 
     if terminated or truncated:
