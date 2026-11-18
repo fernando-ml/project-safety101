@@ -1,4 +1,4 @@
-<h2>A Stackelberg-based perception approach with PPO-Lagrangian for safe reinforcement learning</h2>
+<h2>A Stackelberg-based dual network approach with PPO-Lagrangian for safe reinforcement learning</h2>
 
 Official implementation of the PPO-Lagrangian Stackelberg framework.
 
