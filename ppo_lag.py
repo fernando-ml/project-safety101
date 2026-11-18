@@ -19,32 +19,45 @@ class PPOLag:
         # STEP 1: Initialize actor and critic
         self.actor = FeedForwardNN(self.obs_dim, self.act_dim)
         self.critic = FeedForwardNN(self.obs_dim, 1)
+        self.cost_critic = FeedForwardNN(self.obs_dim, 1)
 
         # Initialize the actor's standard deviation
         self.log_std = nn.Parameter(torch.full((self.act_dim,), -0.5))
 
+        # Initialize the lagrangian in PPO-lag
+        self.lagrange_mult = 0.0
+
         # Initialize optimizers
         self.critic_optim = Adam(self.critic.parameters(), lr=self.lr)
         self.actor_optim = Adam(list(self.actor.parameters()) + [self.log_std], lr=self.lr)
+        self.cost_critic_optim = Adam(self.cost_critic.parameters(), lr=self.lr)
 
     def learn(self, timesteps):
         t_so_far = 0
 
         # STEP 2: Repeat for k = 0, 1, 2...
         while t_so_far < timesteps:
-            
-            batch_obs, batch_acts, batch_log_probs, batch_advs, batch_returns, batch_lens = self.rollout()
+
+            # Collect batch data
+            batch_obs, batch_acts, batch_log_probs, batch_advs, batch_returns, batch_cadvs, batch_creturns, batch_lens, batch_ep_costs = self.rollout()
 
             # Calculate how many timesteps we collected this batch
             t_so_far += np.sum(batch_lens)
 
-            # STEP 5: Calculate advantage using GAE
-            A_k = (batch_advs - batch_advs.mean()) / (batch_advs.std() + 1e-10)
+            # Update lambda once per iteration from the measured episode cost
+            mean_ep_cost = np.mean(batch_ep_costs)
+            self.lagrange_mult = max(0.0, self.lagrange_mult + self.lambda_lr * (mean_ep_cost - self.cost_limit))
+
+            # STEP 5: Calculate advantage using GAE for everything
+            A_r = (batch_advs - batch_advs.mean()) / (batch_advs.std() + 1e-10)
+            A_c = (batch_cadvs - batch_cadvs.mean()) / (batch_cadvs.std() + 1e-10)
+            A_k = (A_r - self.lagrange_mult * A_c) / (1 + self.lagrange_mult)
 
             for _ in range(self.epochs_per_iteration):
 
                 # Calculate pi_theta(a_t | s_t)
                 V, curr_log_probs = self.evaluate(batch_obs, batch_acts)
+                V_c = self.cost_critic(batch_obs).squeeze()
 
                 # Calculate ratios, undoes the log probs
                 ratios = torch.exp(curr_log_probs - batch_log_probs)
@@ -55,16 +68,22 @@ class PPOLag:
 
                 actor_loss = (-torch.min(surr1, surr2)).mean()
                 critic_loss = nn.MSELoss()(V, batch_returns)
+                cost_critic_loss = nn.MSELoss()(V_c, batch_creturns)
 
                 # Calculate gradients and perform backward propagation for actor network
                 self.actor_optim.zero_grad()
                 actor_loss.backward()
                 self.actor_optim.step()
 
-                # Calculate gradients and perform backward propagation for critic network    
+                # Calculate gradients and perform backward propagation for reward critic network    
                 self.critic_optim.zero_grad()    
                 critic_loss.backward()    
                 self.critic_optim.step()
+
+                # Calculate gradients and perform backward propagation for cost critic network
+                self.cost_critic_optim.zero_grad()
+                cost_critic_loss.backward()
+                self.cost_critic_optim.step()
 
     # Takes in batched states and batched actions
     # Outputs the current critic's value and current actor's value
@@ -85,16 +104,20 @@ class PPOLag:
         batch_acts = []             # batch actions
         batch_log_probs = []        # log probs of each action
         batch_rews = []             # batch rewards (list of lists)
-        batch_vals = []             # batch values predicted by critic
-        batch_last_vals = []        # last value in the batch predicted by critic
+        batch_vals = []             # batch reward values predicted by reward critic
+        batch_last_vals = []        # last reward value in the batch predicted by reward critic (GAE)
+        batch_costs = []            # batch costs (list of lists)
+        batch_cvals = []            # batch cost values predicted by cost critic
+        batch_last_cvals = []       # last cost value in the batch predicted by cost critic
+        batch_ep_costs = []         # total cost for an episode
         batch_lens = []             # episodic lengths in batch
 
         # Number of timesteps run so far this batch
         t = 0
         while t < self.timesteps_per_batch:
             # Rewards this episode
-            ep_rews = []
-            ep_vals = []
+            ep_rews, ep_vals = [], []
+            ep_costs, ep_cvals = [], []
             obs, info = self.env.reset()
             done = False
 
@@ -104,11 +127,12 @@ class PPOLag:
 
                 # Collect observation
                 batch_obs.append(obs)
+                obs_t = torch.tensor(obs, dtype=torch.float)
 
                 # Critic prediction for GAE
                 with torch.no_grad():
-                    val = self.critic(torch.tensor(obs, dtype=torch.float)).item()
-                ep_vals.append(val)
+                    ep_vals.append(self.critic(obs_t).item())
+                    ep_cvals.append(self.cost_critic(obs_t).item())
 
                 action, log_prob = self.get_action(obs)
                 obs, rew, cost, terminated, truncated, info = self.env.step(action)
@@ -116,6 +140,7 @@ class PPOLag:
   
                 # Collect reward, action, and log prob
                 ep_rews.append(rew)
+                ep_costs.append(cost)
                 batch_acts.append(action)
                 batch_log_probs.append(log_prob)
 
@@ -124,15 +149,22 @@ class PPOLag:
 
             if terminated:
                 last_val = 0.0
+                last_cval = 0.0
             else:
+                obs_t = torch.tensor(obs, dtype=torch.float)
                 with torch.no_grad():
-                    last_val = self.critic(torch.tensor(obs, dtype=torch.float)).item()
+                    last_val = self.critic(obs_t).item()
+                    last_cval = self.cost_critic(obs_t).item()
 
             # Collect episodic length and rewards
             batch_lens.append(ep_t + 1) # plus 1 because timestep starts at 0
             batch_rews.append(ep_rews)
             batch_vals.append(ep_vals)
             batch_last_vals.append(last_val)
+            batch_costs.append(ep_costs)
+            batch_cvals.append(ep_cvals)
+            batch_last_cvals.append(last_cval)
+            batch_ep_costs.append(sum(ep_costs)) 
 
         
         # Reshape data as tensors in the shape specified before returning
@@ -140,11 +172,13 @@ class PPOLag:
         batch_acts = torch.tensor(np.array(batch_acts), dtype=torch.float)
         batch_log_probs = torch.tensor(np.array(batch_log_probs), dtype=torch.float)
 
-        # STEP 4: Compute rewards-to-go
+        # STEP 4: Compute GAE
         batch_advs, batch_returns = self.compute_gae(batch_rews, batch_vals, batch_last_vals)
+        batch_cadvs, batch_creturns = self.compute_gae(batch_costs, batch_cvals, batch_last_cvals)
+
 
         # Return the batch data
-        return batch_obs, batch_acts, batch_log_probs, batch_advs, batch_returns, batch_lens
+        return batch_obs, batch_acts, batch_log_probs, batch_advs, batch_returns, batch_cadvs, batch_creturns, batch_lens, batch_ep_costs
 
     # Samples an action from the actor's current policy
     def get_action(self, obs):
@@ -181,9 +215,11 @@ class PPOLag:
         self.max_timesteps_per_episode = 1500       # timesteps per episode
         self.gamma = 0.95                           # discount factor
         self.epochs_per_iteration = 5               # epochs per iteration
-        self.clip = 0.2                             # epsilon, recommended by paper
+        self.clip = 0.2                             # epsilon
         self.lr = 0.005                             # learning rate
         self.lam = 0.95                             # GAE estimator
+        self.cost_limit = 25                        # cost limit
+        self.lambda_lr = 0.01                       # learning rate for lagrangian
 
 env = safety_gymnasium.make('SafetyPointGoal1-v0')
 model = PPOLag(env)
