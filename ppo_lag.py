@@ -2,7 +2,7 @@ import torch
 import torch.nn as nn
 import numpy as np
 import safety_gymnasium
-import matplotlib.pyplot as plt
+import pickle
 
 from torch.optim import Adam
 from torch.distributions import Normal
@@ -27,7 +27,7 @@ class PPOLag:
 
         # Initialize the lagrangian in PPO-lag
         self.lagrange_param = nn.Parameter(torch.tensor(0.001))
-        self.lambda_optim = Adam([self.lagrange_param], lr=0.035)
+        self.lambda_optim = Adam([self.lagrange_param], lr=self.lambda_lr)
 
 
         # Initialize optimizers
@@ -121,7 +121,7 @@ class PPOLag:
             self.history['steps'].append(t_so_far)
             self.history['ep_return'].append(np.mean(batch_ep_rews))
             self.history['ep_cost'].append(mean_ep_cost)
-            self.history['lambda'].append(self.lagrange_param)
+            self.history['lambda'].append(lam)
             self.history['std'].append(torch.exp(self.log_std).mean().item())
             self.history['actor_loss'].append(actor_loss.item())
             self.history['critic_loss'].append(critic_loss.item())
@@ -271,11 +271,14 @@ class PPOLag:
         self.lr = 0.0003                            # learning rate
         self.lam = 0.95                             # GAE estimator
         self.cost_limit = 25                        # cost limit
-        self.lambda_lr = 0.001                      # learning rate for lagrangian
+        self.lambda_lr = 0.035                      # learning rate for lagrangian
 
 env = safety_gymnasium.make('SafetyPointGoal1-v0')
 model = PPOLag(env)
 model.learn(2000000)
+
+with open('history.pkl', 'wb') as f:
+    pickle.dump(model.history, f)
 
 # Test it out
 env = safety_gymnasium.make("SafetyPointGoal1-v0", render_mode="human")
@@ -288,22 +291,3 @@ for i in range(10000):
 
     if terminated or truncated:
         break
-
-h = model.history
-fig, ax = plt.subplots(4, 2, figsize=(12, 12), sharex=True)
-ax = ax.flatten()
-
-ax[0].plot(h['steps'], h['ep_return']);        ax[0].set_title('Episode return')
-ax[1].plot(h['steps'], h['ep_cost'])
-ax[1].axhline(model.cost_limit, ls='--', c='r'); ax[1].set_title('Episode cost (dashed = limit)')
-ax[2].plot(h['steps'], h['lambda']);           ax[2].set_title('Lambda')
-ax[3].plot(h['steps'], h['std']);              ax[3].set_title('Policy std')
-ax[4].plot(h['steps'], h['actor_loss']);       ax[4].set_title('Actor loss')
-ax[5].plot(h['steps'], h['critic_loss']);      ax[5].set_title('Reward critic loss')
-ax[6].plot(h['steps'], h['cost_critic_loss']); ax[6].set_title('Cost critic loss')
-
-for a in ax[-2:]:
-    a.set_xlabel('Timesteps')
-plt.tight_layout()
-plt.savefig('training.png')
-plt.show()
