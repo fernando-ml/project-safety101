@@ -2,6 +2,7 @@ import torch
 import torch.nn as nn
 import numpy as np
 import safety_gymnasium
+import matplotlib.pyplot as plt
 
 from torch.optim import Adam
 from torch.distributions import Normal
@@ -34,6 +35,13 @@ class PPOLag:
         self.actor_optim = Adam(list(self.actor.parameters()) + [self.log_std], lr=self.lr)
         self.cost_critic_optim = Adam(self.cost_critic.parameters(), lr=self.lr)
 
+        # Initialize history
+        self.history = {
+            'steps': [], 'ep_return': [], 'ep_cost': [],
+            'lambda': [], 'std': [],
+            'actor_loss': [], 'critic_loss': [], 'cost_critic_loss': []
+        }
+
     def learn(self, timesteps):
         t_so_far = 0
 
@@ -41,12 +49,13 @@ class PPOLag:
         while t_so_far < timesteps:
 
             # Collect batch data
-            batch_obs, batch_acts, batch_log_probs, batch_advs, batch_returns, batch_cadvs, batch_creturns, batch_lens, batch_ep_costs = self.rollout()
+            batch_obs, batch_acts, batch_log_probs, batch_advs, batch_returns, batch_cadvs, batch_creturns, batch_lens, batch_ep_costs, batch_ep_rews = self.rollout()
 
             # Calculate how many timesteps we collected this batch
             t_so_far += np.sum(batch_lens)
 
             # Update lambda once per iteration from the measured episode cost
+            mean_ep_rew = np.mean(batch_ep_rews)
             mean_ep_cost = np.mean(batch_ep_costs)
             self.lambda_optim.zero_grad()
             (-self.lagrange_param * (mean_ep_cost - self.cost_limit)).backward()
@@ -105,9 +114,18 @@ class PPOLag:
                     cost_critic_loss.backward()
                     self.cost_critic_optim.step()
 
-            print(f"steps {t_so_far} | ep cost {mean_ep_cost:.1f} | lambda {lam:.3f} | "
-                f"std {torch.exp(self.log_std).mean().item():.3f} | A_c std {batch_cadvs.std().item():.4f} | "
+            print(f"steps {t_so_far} | reward {mean_ep_rew:.1f} | ep cost {mean_ep_cost:.1f} | lambda {lam:.3f} | "
+                  f"std {torch.exp(self.log_std).mean().item():.3f} | A_c std {batch_cadvs.std().item():.4f} | "
                 f"cost critic loss {cost_critic_loss.item():.3f}")
+
+            self.history['steps'].append(t_so_far)
+            self.history['ep_return'].append(np.mean(batch_ep_rews))
+            self.history['ep_cost'].append(mean_ep_cost)
+            self.history['lambda'].append(self.lagrange_param)
+            self.history['std'].append(torch.exp(self.log_std).mean().item())
+            self.history['actor_loss'].append(actor_loss.item())
+            self.history['critic_loss'].append(critic_loss.item())
+            self.history['cost_critic_loss'].append(cost_critic_loss.item())
 
     # Takes in batched states and batched actions
     # Outputs the current critic's value and current actor's value
@@ -130,6 +148,7 @@ class PPOLag:
         batch_rews = []             # batch rewards (list of lists)
         batch_vals = []             # batch reward values predicted by reward critic
         batch_last_vals = []        # last reward value in the batch predicted by reward critic (GAE)
+        batch_ep_rews = []          # total reward for an episode
         batch_costs = []            # batch costs (list of lists)
         batch_cvals = []            # batch cost values predicted by cost critic
         batch_last_cvals = []       # last cost value in the batch predicted by cost critic
@@ -185,6 +204,7 @@ class PPOLag:
             batch_rews.append(ep_rews)
             batch_vals.append(ep_vals)
             batch_last_vals.append(last_val)
+            batch_ep_rews.append(sum(ep_rews))
             batch_costs.append(ep_costs)
             batch_cvals.append(ep_cvals)
             batch_last_cvals.append(last_cval)
@@ -199,9 +219,8 @@ class PPOLag:
         batch_advs, batch_returns = self.compute_gae(batch_rews, batch_vals, batch_last_vals)
         batch_cadvs, batch_creturns = self.compute_gae(batch_costs, batch_cvals, batch_last_cvals)
 
-
         # Return the batch data
-        return batch_obs, batch_acts, batch_log_probs, batch_advs, batch_returns, batch_cadvs, batch_creturns, batch_lens, batch_ep_costs
+        return batch_obs, batch_acts, batch_log_probs, batch_advs, batch_returns, batch_cadvs, batch_creturns, batch_lens, batch_ep_costs, batch_ep_rews
 
     # Samples an action from the actor's current policy
     def get_action(self, obs):
@@ -256,7 +275,7 @@ class PPOLag:
 
 env = safety_gymnasium.make('SafetyPointGoal1-v0')
 model = PPOLag(env)
-model.learn(1000000)
+model.learn(2000000)
 
 # Test it out
 env = safety_gymnasium.make("SafetyPointGoal1-v0", render_mode="human")
@@ -269,3 +288,22 @@ for i in range(10000):
 
     if terminated or truncated:
         break
+
+h = model.history
+fig, ax = plt.subplots(4, 2, figsize=(12, 12), sharex=True)
+ax = ax.flatten()
+
+ax[0].plot(h['steps'], h['ep_return']);        ax[0].set_title('Episode return')
+ax[1].plot(h['steps'], h['ep_cost'])
+ax[1].axhline(model.cost_limit, ls='--', c='r'); ax[1].set_title('Episode cost (dashed = limit)')
+ax[2].plot(h['steps'], h['lambda']);           ax[2].set_title('Lambda')
+ax[3].plot(h['steps'], h['std']);              ax[3].set_title('Policy std')
+ax[4].plot(h['steps'], h['actor_loss']);       ax[4].set_title('Actor loss')
+ax[5].plot(h['steps'], h['critic_loss']);      ax[5].set_title('Reward critic loss')
+ax[6].plot(h['steps'], h['cost_critic_loss']); ax[6].set_title('Cost critic loss')
+
+for a in ax[-2:]:
+    a.set_xlabel('Timesteps')
+plt.tight_layout()
+plt.savefig('training.png')
+plt.show()
