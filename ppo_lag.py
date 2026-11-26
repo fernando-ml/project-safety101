@@ -1,5 +1,6 @@
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 import numpy as np
 import safety_gymnasium
 import pickle
@@ -53,16 +54,14 @@ class PPOLag:
 
             # Calculate how many timesteps we collected this batch
             t_so_far += np.sum(batch_lens)
-
-            # Update lambda once per iteration from the measured episode cost
             mean_ep_rew = np.mean(batch_ep_rews)
             mean_ep_cost = np.mean(batch_ep_costs)
+
+            # Update lambda once per iteration from the measured episode cost
             self.lambda_optim.zero_grad()
-            (-self.lagrange_param * (mean_ep_cost - self.cost_limit)).backward()
+            (-F.softplus(self.lagrange_param) * (mean_ep_cost - self.cost_limit)).backward()
             self.lambda_optim.step()
-            with torch.no_grad():
-                self.lagrange_param.clamp_(min=0.0)
-            lam = self.lagrange_param.item()
+            lam = F.softplus(self.lagrange_param).item()
 
             # STEP 5: Calculate advantage using GAE for everything
             A_r = (batch_advs - batch_advs.mean()) / (batch_advs.std() + 1e-10)
@@ -266,7 +265,7 @@ class PPOLag:
         self.max_timesteps_per_episode = 1500       # timesteps per episode
         self.gamma = 0.99                           # discount factor
         self.epochs_per_iteration = 10              # epochs per iteration
-        self.minibatch_size = 64                    # minibatch size
+        self.minibatch_size = 256                    # minibatch size
         self.clip = 0.2                             # epsilon
         self.lr = 0.0003                            # learning rate
         self.lam = 0.95                             # GAE estimator
