@@ -6,4 +6,4 @@ This program was developed with Python 3.10.
 
 <h3>Performance</h3>
 
-Training data can be seen in the plots folder.
+Training data can be seen in the <code>plots</code> folder.
