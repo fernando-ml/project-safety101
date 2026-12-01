@@ -286,7 +286,7 @@ class PPOLag:
 
 env = safety_gymnasium.make('SafetyPointGoal1-v0')
 model = PPOLag(env)
-model.learn(2000000)
+model.learn(5000000)
 
 with open('history.pkl', 'wb') as f:
     pickle.dump(model.history, f)
