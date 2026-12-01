@@ -30,7 +30,6 @@ class PPOLag:
         self.lagrange_param = nn.Parameter(torch.tensor(0.001))
         self.lambda_optim = Adam([self.lagrange_param], lr=self.lambda_lr)
 
-
         # Initialize optimizers
         self.critic_optim = Adam(self.critic.parameters(), lr=self.lr)
         self.actor_optim = Adam(list(self.actor.parameters()) + [self.log_std], lr=self.lr)
@@ -265,7 +264,7 @@ class PPOLag:
         self.max_timesteps_per_episode = 1500       # timesteps per episode
         self.gamma = 0.99                           # discount factor
         self.epochs_per_iteration = 10              # epochs per iteration
-        self.minibatch_size = 256                    # minibatch size
+        self.minibatch_size = 64                    # minibatch size
         self.clip = 0.2                             # epsilon
         self.lr = 0.0003                            # learning rate
         self.lam = 0.95                             # GAE estimator
