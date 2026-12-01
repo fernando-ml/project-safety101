@@ -65,7 +65,7 @@ class PPOLag:
             # STEP 5: Calculate advantage using GAE for everything
             A_r = (batch_advs - batch_advs.mean()) / (batch_advs.std() + 1e-10)
             c_std = batch_cadvs.std()
-            A_c = (batch_cadvs - batch_cadvs.mean()) / (c_std + 1e-3) if c_std > 1e-3 else torch.zeros_like(batch_cadvs)
+            A_c = batch_cadvs - batch_cadvs.mean() # not normalized, like in OmniSafe
             A_k = (A_r - lam * A_c) / (1 + lam)
 
             n = batch_obs.shape[0]
