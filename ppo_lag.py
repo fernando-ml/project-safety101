@@ -70,6 +70,10 @@ class PPOLag:
 
             n = batch_obs.shape[0]
 
+            # Freeze the policy that collected this batch
+            with torch.no_grad():
+                old_dist = Normal(self.actor(batch_obs), torch.exp(self.log_std).clone())
+
             for _ in range(self.epochs_per_iteration):
 
                 for mb in self.get_minibatch_indices(n):
@@ -111,6 +115,13 @@ class PPOLag:
                     self.cost_critic_optim.zero_grad()
                     cost_critic_loss.backward()
                     self.cost_critic_optim.step()
+
+                # KL early stop: has the policy drifted too far from the one that collected the data?
+                with torch.no_grad():
+                    new_dist = Normal(self.actor(batch_obs), torch.exp(self.log_std))
+                    kl = torch.distributions.kl_divergence(old_dist, new_dist).sum(-1).mean().item()
+                if kl > self.target_kl:
+                    break
 
             print(f"steps {t_so_far} | reward {mean_ep_rew:.1f} | ep cost {mean_ep_cost:.1f} | lambda {lam:.3f} | "
                   f"std {torch.exp(self.log_std).mean().item():.3f} | A_c std {batch_cadvs.std().item():.4f} | "
@@ -162,6 +173,7 @@ class PPOLag:
             obs, info = self.env.reset()
             done = False
 
+            # Training loop (this is ONE episode)
             for ep_t in range(self.max_timesteps_per_episode):
                 # Increment timesteps ran this batch so far
                 t += 1
@@ -270,6 +282,7 @@ class PPOLag:
         self.lam = 0.95                             # GAE estimator
         self.cost_limit = 25                        # cost limit
         self.lambda_lr = 0.035                      # learning rate for lagrangian
+        self.target_kl = 0.02                       # KL early stop threshold
 
 env = safety_gymnasium.make('SafetyPointGoal1-v0')
 model = PPOLag(env)
