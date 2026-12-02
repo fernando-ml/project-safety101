@@ -1,0 +1,13 @@
+# virtual environments
+omni-env/
+venv/
+.venv/
+
+# OmniSafe training logs
+runs/
+
+# Python cache
+__pycache__/
+
+# macOS
+.DS_Store
