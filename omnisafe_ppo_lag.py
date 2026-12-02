@@ -3,7 +3,6 @@ import omnisafe
 custom_cfgs = {
     'seed': 0,
     'train_cfgs': {
-        'total_steps': 10_000_000,
         'torch_threads': 4,
     },
     'logger_cfgs': {
