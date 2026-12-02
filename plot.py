@@ -2,7 +2,13 @@ import pickle
 import matplotlib.pyplot as plt
 import glob
 import pandas as pd
+from pathlib import Path
 
+# Create output directory
+dest = Path("plots")
+dest.mkdir(parents=True, exist_ok=True)
+
+# Open omnisafe runs
 csv = sorted(glob.glob('runs/PPOLag-{SafetyPointGoal1-v0}/seed-*/progress.csv'))[-1]
 omni = pd.read_csv(csv)
 omni_steps = omni['TotalEnvSteps']
@@ -43,7 +49,7 @@ ax[3].set_title('Policy std')
 ax[3].set_xlabel('Timesteps')
 
 fig1.tight_layout()
-fig1.savefig('training_main.png', dpi=200, bbox_inches='tight')
+fig1.savefig(dest / 'training_main.png', dpi=200, bbox_inches='tight')
 
 # Figure 2: the three losses
 fig2, ax2 = plt.subplots(1, 3, figsize=(14, 4), sharex=True)
@@ -61,6 +67,6 @@ for a in ax2:
     a.set_xlabel('Timesteps')
 
 fig2.tight_layout()
-fig2.savefig('training_losses.png', dpi=200, bbox_inches='tight')
+fig2.savefig(dest / 'training_losses.png', dpi=200, bbox_inches='tight')
 
 plt.show()
